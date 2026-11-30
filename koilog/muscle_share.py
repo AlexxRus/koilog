@@ -41,6 +41,9 @@ API:
         числа и DOI/журнал).
     ``delta_v1_to_v2(conn)`` — отчёт дельты v1→v2 на живой базе: построчно
         сдвинувшиеся пары, оставшиеся v1, сверка с отпечатком §2.4.
+    ``rank_envelope(conn, version='v2', seed=MC_SEED, n=MC_N,
+        envelope=ENVELOPE_PCT)`` — ранг кг-нагрузки с MC-envelope (MS-Q3):
+        базовый порядок, [min–max] ранга, число сдвигов.
 
 Инвариант pipeline autotest: Σ(доля×E) = E для каждого подхода (residual=0).
 Чувствительность ±20%: seed=99, draws=2000; ранги #2–#17 нестабильны.
@@ -49,6 +52,7 @@ API:
 from __future__ import annotations
 
 import collections
+import random
 import sqlite3
 from datetime import date as date_cls, timedelta
 
@@ -527,6 +531,13 @@ _OVERRIDE_PROVENANCE_V2: dict[tuple[str, tuple[str, ...]], dict[str, object]] = 
 VERSION = "v2"
 VERSION_DATE = "2026-11-09"
 
+#: Параметры MC-envelope рангов (MS-Q3 / W3, канон Task 62): ±20 % на доли
+#: каждого профиля, seed=99, n=2000 в витрине; юнит — быстрый
+#: детерминированный прогон n ≤ 200.
+MC_SEED = 99
+MC_N = 2000
+ENVELOPE_PCT = 0.20
+
 #: Отпечаток §2.4 пререга: v1 обязан воспроизводить его бит-в-бит.
 #: Используется только отчётом ``delta_v1_to_v2`` как контроль пула/фильтров,
 #: не как тестовая константа (правило W7-(g)).
@@ -564,15 +575,30 @@ def _shares_v2(profile: tuple[str, ...]) -> dict[str, float]:
     return _normalize(_SHARES_V2[profile])
 
 
+def _check_version(version: str) -> None:
+    """Явная версия: только ``"v1"`` и ``"v2"`` (MS-199 шаг 2, п. 4).
+
+    Иначе — ``ValueError``: молчаливый провал в v2 (прежнее поведение
+    «всё, кроме "v1"») запрещён.
+    """
+    if version not in ("v1", "v2"):
+        raise ValueError(
+            f"неизвестная версия {version!r}: разрешены только 'v1' и 'v2'")
+
+
 def share_of(exercise: str, version: str = "v1") -> dict[str, float] | None:
     """Доли мышц упражнения по таблице v1 или v2.
 
     Args:
         exercise: имя упражнения.
-        version: "v1" (по умолчанию — контракт отката PW-99) или "v2".
+        version: "v1" (по умолчанию — контракт отката PW-99) или "v2";
+            иное — ``ValueError``.
 
     Returns:
         Словарь {мышца: доля} или None, если упражнение не имеет профиля.
+
+    Raises:
+        ValueError: версия не "v1" и не "v2".
 
     Примечание:
         v2 — **относительная активация, %MVC**, не «доля силы»; см.
@@ -580,6 +606,7 @@ def share_of(exercise: str, version: str = "v1") -> dict[str, float] | None:
         Для тяг сначала применяется групповой override (вертикальная
         5/2/2/1, горизонтальная 4/3/2/1), затем базовая строка профиля.
     """
+    _check_version(version)
     from . import muscles, taxonomy
 
     prof = muscles.muscles_of(exercise)
@@ -632,6 +659,121 @@ def _journals_of(profile: tuple[str, ...]) -> str:
     if not seen:
         return "экспертная модель v1 (PW-99)"
     return "; ".join(seen)
+
+
+def rank_envelope(
+    conn: sqlite3.Connection,
+    version: str = "v2",
+    seed: int = MC_SEED,
+    n: int = MC_N,
+    envelope: float = ENVELOPE_PCT,
+    bucket: str = "all",
+    since: str | None = None,
+    include_gravitron: bool = True,
+) -> dict[str, object]:
+    """Ранг кг-нагрузки с MC-envelope ±envelope (MS-Q3 / W3, display-only).
+
+    На каждом из ``n`` бросков доли каждого профиля умножаются на
+    U[1 − envelope, 1 + envelope] и нормируются к Σ=1; ранг пересчитывается
+    по возмущённым суммам кг по мышцам. Детерминирован: одинаковый
+    ``seed`` → одинаковый результат (``random.Random(seed)``).
+
+    Args:
+        conn: подключение к базе тренировок (read-only по смыслу).
+        version: "v1" или "v2" (явная валидация, MS-199 шаг 2, п. 4).
+        seed: seed MC (по умолчанию MC_SEED = 99, канон Task 62).
+        n: число бросков (по умолчанию MC_N = 2000; в юните ≤ 200).
+        envelope: возмущение долей (по умолчанию ENVELOPE_PCT = 0.20,
+            т.е. ±20 %).
+        bucket: 'all' или '90' (окно от якоря, как в ``totals_by_muscle``).
+        since: явная дата начала окна (перекрывает bucket='90').
+        include_gravitron: включать гравитрон (по умолчанию да).
+
+    Returns:
+        dict: ``version``/``seed``/``n``/``envelope``, ``base`` (Counter кг
+        по мышцам), ``order`` (базовый ранг), ``lo``/``hi`` (мин/макс ранга
+        по броскам), ``flips`` (число сдвигов порядка), ``top3`` (Counter
+        вариантов топ-3).
+
+    Raises:
+        ValueError: неизвестная ``version``; в пуле упражнение без шаблона.
+    """
+    _check_version(version)
+    pool = _pool_rows(conn)
+    result: dict[str, object] = {
+        "version": version,
+        "seed": seed,
+        "n": n,
+        "envelope": envelope,
+        "base": collections.Counter(),
+        "order": [],
+        "lo": {},
+        "hi": {},
+        "flips": 0,
+        "top3": collections.Counter(),
+    }
+    if not pool:
+        return result
+
+    if since is None and bucket == "90":
+        anchor = date_cls.fromisoformat(max(r["date"] for r in pool))
+        since = (anchor - timedelta(days=89)).isoformat()
+
+    by_ex: dict[str, float] = {}
+    shares: dict[str, dict[str, float]] = {}
+    for r in pool:
+        if since and r["date"] < since:
+            continue
+        if not include_gravitron and r["is_gravitron"]:
+            continue
+        sh = share_of(r["exercise"], version=version)
+        if sh is None:
+            raise ValueError(f"нет шаблона долей для упражнения: {r['exercise']}")
+        e = 0.0
+        if r["weight"] is not None and r["reps"] is not None:
+            e = float(r["weight"]) * float(r["reps"])
+        by_ex[r["exercise"]] = by_ex.get(r["exercise"], 0.0) + e
+        shares[r["exercise"]] = sh
+
+    base: collections.Counter = collections.Counter()
+    for exercise, value in by_ex.items():
+        for m, w in shares[exercise].items():
+            base[m] += value * w
+    order = [m for m, _ in base.most_common()]
+
+    result["base"] = base
+    result["order"] = order
+    if not order:
+        return result
+
+    rng = random.Random(seed)
+    lo = {m: len(order) for m in order}
+    hi = {m: 0 for m in order}
+    top3: collections.Counter = collections.Counter()
+    flips = 0
+    lo_edge = 1.0 - envelope
+    hi_edge = 1.0 + envelope
+    for _ in range(n):
+        pert = collections.Counter()
+        for exercise, value in by_ex.items():
+            sh = shares[exercise]
+            raw = {m: w * rng.uniform(lo_edge, hi_edge) for m, w in sh.items()}
+            total = sum(raw.values())
+            for m, v in raw.items():
+                pert[m] += value * (v / total)
+        o = [m for m, _ in pert.most_common()]
+        if o != order:
+            flips += 1
+        top3[tuple(o[:3])] += 1
+        for rank, m in enumerate(o, 1):
+            lo[m] = min(lo[m], rank)
+            hi[m] = max(hi[m], rank)
+
+    result["lo"] = lo
+    result["hi"] = hi
+    result["flips"] = flips
+    result["top3"] = top3
+    return result
 
 
 def format_shares(version: str = "v1") -> str:

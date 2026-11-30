@@ -22,10 +22,20 @@
 
 Правило W7-(g): живой отпечаток §2.4 в тестах **не** прибивается — только
 свойства (Σ=1, residual=0, полнота провенанса). Числа §2 — docs-дельта.
+
+MS-199 шаг 2 (2026-11-30, +3 проверки, 12 → 15): (13) AST-фенс импорта
+по пререгу MS-199 §5.1 — шесть модулей решений не импортируют
+muscle_share по ``ast.parse`` исходника (текстовый фенс п. 11 сохранён);
+(14) MC-envelope рангов v2 (MS-Q3: константы ``MC_SEED = 99`` /
+``MC_N = 2000`` / ``ENVELOPE_PCT = 0.20``, детерминизм одинакового
+seed, ветка v2 не подменена v1; полный ``n = 2000`` — в витрине
+``koilog.ipynb``, не в юните); (15) явная валидация ``share_of(version=)``
+— всё, кроме "v1"/"v2", бросает ``ValueError``.
 """
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import sqlite3
 import subprocess
@@ -468,6 +478,135 @@ class DecisionsUntouchedTests(unittest.TestCase):
 
             self.assertEqual(before, after)
             self.assertEqual(before[3], after[3], "muscle_share писал в базу")
+
+
+class ImportFenceAstTests(unittest.TestCase):
+    """MS-199 шаг 2, п. 1: импорт-фенс по пререгу §5.1 — по AST исходника.
+
+    Текстовый фенс (``FormatAndFenceTests``, п. 11) сохранён рядом, не
+    удалён; образец подхода — ``tests/test_health_groups.py:480-510``.
+    """
+
+    DECISION_MODULES = (
+        "koilog/health/state.py",
+        "koilog/health/retrain.py",
+        "koilog/health/ml.py",
+        "koilog/health/score.py",
+        "koilog/health/digest.py",
+        "koilog/health/groups.py",
+    )
+
+    @staticmethod
+    def _imported_tokens(tree) -> set[str]:
+        """Дотированные фрагменты импортируемых модулей (import / from).
+
+        Упоминание ``muscle_share`` в docstring или комментарии — не
+        импорт: AST строки-литералы не видит.
+        """
+        found: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    found.update(alias.name.split("."))
+            elif isinstance(node, ast.ImportFrom):
+                if node.module:
+                    found.update(node.module.split("."))
+                for alias in node.names:
+                    found.update(alias.name.split("."))
+        return found
+
+    def test_decision_modules_do_not_import_muscle_share(self):
+        """§5.1: ни один из шести модулей решений не импортирует
+        muscle_share (ни ``import``, ни from-import).
+
+        Проверка — по графу импортов исходника (``ast.parse``), а не по
+        ``sys.modules`` (тот уже загрязнён импортами тестов).
+        """
+        for rel in self.DECISION_MODULES:
+            path = ROOT / rel
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+            self.assertNotIn(
+                "muscle_share", self._imported_tokens(tree),
+                f"{rel} импортирует muscle_share — фенс MS-199 §5.1")
+
+        # Положительный контроль: сборщик видит все формы импорта
+        # в синтетической строке (тест — не пустая проверка).
+        probe = ast.parse(
+            "import koilog.muscle_share\n"
+            "from koilog import muscle_share\n"
+            "from koilog.muscle_share import share_of\n"
+            "from . import muscle_share\n"
+            "from .muscle_share import share_of\n")
+        self.assertIn("muscle_share", self._imported_tokens(probe))
+
+
+class RankEnvelopeV2Tests(unittest.TestCase):
+    """MS-199 шаг 2, п. 2: MC-envelope рангов v2 (MS-Q3 / W3)."""
+
+    def test_constants_and_deterministic_v2_run(self):
+        """Канон MS-Q3: seed=99, n=2000, ±20 %; тот же seed → тот же результат.
+
+        Юнит — быстрый детерминированный прогон (n=50 ≤ 200); полный
+        n=2000 — в витрине ``koilog.ipynb``, не в юните.
+        """
+        self.assertEqual(muscle_share.MC_SEED, 99)
+        self.assertEqual(muscle_share.MC_N, 2000)
+        self.assertEqual(muscle_share.ENVELOPE_PCT, 0.20)
+
+        conn = _sample_db()
+        r1 = muscle_share.rank_envelope(conn, version="v2", n=50)
+        r2 = muscle_share.rank_envelope(conn, version="v2", n=50)
+        self.assertEqual(r1, r2, "одинаковый seed → одинаковый результат")
+        self.assertEqual(r1["version"], "v2")
+        self.assertEqual(r1["seed"], 99)
+        self.assertEqual(r1["n"], 50)
+        self.assertEqual(r1["envelope"], 0.20)
+
+        # 12 мышц — объединение профилей синтетики (П1, П2, П5, П26, П3×2).
+        n_muscles = len(r1["order"])
+        self.assertEqual(n_muscles, 12)
+        self.assertEqual(n_muscles, len(r1["base"]))
+        for m in r1["order"]:
+            self.assertGreaterEqual(r1["lo"][m], 1)
+            self.assertLessEqual(r1["hi"][m], n_muscles)
+            self.assertLessEqual(r1["lo"][m], r1["hi"][m])
+        self.assertTrue(r1["top3"])
+
+        # Ветка v2 реально используется: base кг = v2-суммы
+        # ``totals_by_muscle`` (a≈ — порядок сложения плавающей точки
+        # отличается), а не v1: для смещённого профиля П2 v1 даёт
+        # квадрицепсу 0.5, v2 — 0.652776.
+        kg2, _koi2, _sets2 = muscle_share.totals_by_muscle(conn, version="v2")
+        kg1, _koi1, _sets1 = muscle_share.totals_by_muscle(conn, version="v1")
+        for m, value in kg2.items():
+            self.assertAlmostEqual(
+                r1["base"][m], value, places=6,
+                msg=f"base кг расходятся с v2-суммами: {m}")
+        self.assertNotAlmostEqual(
+            r1["base"]["квадрицепс"], kg1["квадрицепс"], places=6,
+            msg="ветка v2 подменена v1 (квадрицепс)")
+
+
+class ShareOfVersionTests(unittest.TestCase):
+    """MS-199 шаг 2, п. 4: явная валидация ``share_of(version=)``."""
+
+    def test_unknown_version_raises_value_error(self):
+        """Всё, кроме "v1"/"v2", — ValueError, не молчаливый провал в v2."""
+        for bad in ("v3", "", "V2", "v2 ", "latest"):
+            with self.subTest(version=bad):
+                with self.assertRaises(ValueError) as cm:
+                    muscle_share.share_of(CHEST, version=bad)
+                self.assertIn("v1", str(cm.exception))
+                self.assertIn("v2", str(cm.exception))
+
+        # Действующие версии работают как раньше: default = v1
+        # (контракт отката PW-99), v2 — явно.
+        self.assertEqual(
+            muscle_share.share_of(CHEST, version="v1"),
+            muscle_share.share_of(CHEST))
+        self.assertEqual(
+            set(muscle_share.share_of(CHEST, version="v2")),
+            {"грудь", "трицепс", "дельты передние"})
 
 
 if __name__ == "__main__":
